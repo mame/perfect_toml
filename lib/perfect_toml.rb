@@ -20,8 +20,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-require "strscan"
-
 module PerfectTOML
   VERSION = "0.9.1"
 
@@ -321,22 +319,79 @@ module PerfectTOML
   class ParseError < StandardError; end
 
   class Parser # :nodoc:
+    # The parser reads the source one byte at a time with String#getbyte and
+    # String#byteslice. It uses neither StringScanner nor Regexp, so no byte
+    # of the source reaches the strscan extension or the regexp engine.
+    #
+    # Every delimiter of TOML is an ASCII character, and no byte of a
+    # multibyte UTF-8 character is in the ASCII range, so reading bytes gives
+    # the same result as reading characters.
+
+    # Classes of bytes, as bit flags in BYTE_CLASS
+    BARE_KEY           = 1 << 0  # A-Za-z0-9_-
+    DIGIT              = 1 << 1  # 0-9
+    HEX_DIGIT          = 1 << 2  # 0-9A-Fa-f
+    OCT_DIGIT          = 1 << 3  # 0-7
+    BIN_DIGIT          = 1 << 4  # 0-1
+    WORD               = 1 << 5  # A-Za-z0-9_ and all non-ASCII bytes
+    COMMENT            = 1 << 6  # body of a comment
+    BASIC              = 1 << 7  # body of a basic string
+    LITERAL            = 1 << 8  # body of a literal string
+    ML_BASIC           = 1 << 9  # body of a multiline basic string, except CR
+    ML_LITERAL         = 1 << 10 # body of a multiline literal string, except CR
+    ML_BASIC_OR_CR     = 1 << 11 # ML_BASIC and CR (TOML v1.0.0 allows a bare CR)
+    ML_LITERAL_OR_CR   = 1 << 12 # ML_LITERAL and CR
+
+    # The index of BYTE_CLASS for the end of the source
+    EOS = 256
+
+    BYTE_CLASS = Array.new(257) do |b|
+      next 0 if b == EOS
+
+      alpha = (0x41 <= b && b <= 0x5a) || (0x61 <= b && b <= 0x7a)
+      digit = 0x30 <= b && b <= 0x39
+      # control characters that no string or comment may contain
+      control = b <= 0x08 || (0x0b <= b && b <= 0x0c) || (0x0e <= b && b <= 0x1f) || b == 0x7f
+      newline = b == 0x0a || b == 0x0d
+
+      flags = 0
+      flags |= BARE_KEY if alpha || digit || b == 0x5f || b == 0x2d
+      flags |= DIGIT if digit
+      flags |= HEX_DIGIT if digit || (0x41 <= b && b <= 0x46) || (0x61 <= b && b <= 0x66)
+      flags |= OCT_DIGIT if 0x30 <= b && b <= 0x37
+      flags |= BIN_DIGIT if b == 0x30 || b == 0x31
+      flags |= WORD if alpha || digit || b == 0x5f || b >= 0x80
+      unless control
+        flags |= COMMENT unless newline
+        flags |= BASIC unless newline || b == 0x22 || b == 0x5c
+        flags |= LITERAL unless newline || b == 0x27
+        flags |= ML_BASIC unless b == 0x0d || b == 0x22 || b == 0x5c
+        flags |= ML_LITERAL unless b == 0x0d || b == 0x27
+        flags |= ML_BASIC_OR_CR unless b == 0x22 || b == 0x5c
+        flags |= ML_LITERAL_OR_CR unless b == 0x27
+      end
+      flags
+    end.freeze
+
     def initialize(src, version, symbolize_names)
-      @s = StringScanner.new(src)
+      str = String.try_convert(src)
+      unless str
+        name = src.nil? || src == true || src == false ? src.inspect : src.class
+        raise TypeError, "no implicit conversion of #{ name } into String"
+      end
+      unless str.encoding.ascii_compatible?
+        raise Encoding::CompatibilityError, "incompatible encoding: #{ str.encoding }"
+      end
+      raise ArgumentError, "invalid byte sequence in #{ str.encoding }" unless str.valid_encoding?
+
+      @src = str
+      @pos = 0
       @symbolize_names = symbolize_names
       @root_node = @topic_node = Node.new(1, nil)
 
-      @re_escape_char = version == :TOML_1_0_0 ?
-        /([btnfr"\\])|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})/ :
-        /([btnfre"\\])|x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})/
-      @re_multiline_basic_string = version == :TOML_1_0_0 ?
-        /[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f"\\]*/ :
-        /([^\x00-\x08\x0b-\x1f\x7f"\\]|\r\n)*/
-      @re_multiline_literal_string = version == :TOML_1_0_0 ?
-        /[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f']*/ :
-        /([^\x00-\x08\x0b-\x1f\x7f']|\r\n)*/
-      @omitted_seconds = version != :TOML_1_0_0 ? "0" : nil
-      @allow_newline_in_inline_table = version != :TOML_1_0_0
+      @toml_1_0 = version == :TOML_1_0_0
+      @omitted_seconds = @toml_1_0 ? nil : "0"
+      @allow_newline_in_inline_table = !@toml_1_0
     end
 
     def parse
@@ -348,11 +403,11 @@ module PerfectTOML
     # error handling
 
     def error(msg)
-      prev = @s.string.byteslice(0, @s.pos)
+      prev = @src.byteslice(0, @pos)
       last_newline = prev.rindex("\n")
       bol = last_newline ? prev[0, last_newline + 1].bytesize : 0
       lineno = prev.count("\n") + 1
-      column = @s.pos - bol + 1
+      column = @pos - bol + 1
       raise ParseError, "#{ msg } at line %d column %d" % [lineno, column]
     end
 
@@ -361,43 +416,159 @@ module PerfectTOML
     end
 
     def unexpected_error
-      if @s.eos?
-        error "unexpected end"
-      elsif @s.scan(/[A-Za-z0-9_\-]+/)
-        str = @s[0]
-        @s.unscan
-        error "unexpected identifier found: #{ str.dump }"
+      error "unexpected end" if eos?
+
+      last = skip_class(@pos, BARE_KEY)
+      if last > @pos
+        error "unexpected identifier found: #{ @src.byteslice(@pos, last - @pos).dump }"
       else
-        error "unexpected character found: #{ @s.peek(1).dump }"
+        error "unexpected character found: #{ @src.byteslice(@pos, 1).dump }"
       end
     end
 
     def redefine_key_error(keys, dup_key)
-      @s.pos = @keys_start_pos
+      @pos = @keys_start_pos
       keys = (keys + [dup_key]).map {|key| Generator.escape_key(key) }.join(".")
       error "cannot redefine `#{ keys }`"
+    end
+
+    # helpers for scanning
+
+    def eos?
+      @pos >= @src.bytesize
+    end
+
+    # Returns the position of the first byte at or after pos that is not in the class.
+    def skip_class(pos, klass)
+      src = @src
+      pos += 1 while BYTE_CLASS[src.getbyte(pos) || EOS] & klass != 0
+      pos
+    end
+
+    # Reads the bytes of the class, and returns them as a String.
+    def scan_class(klass)
+      start = @pos
+      @pos = skip_class(start, klass)
+      @src.byteslice(start, @pos - start)
+    end
+
+    # Reads the body of a multiline string, in which TOML v1.1.0 allows a CR only before a LF.
+    def scan_multiline(klass)
+      src = @src
+      start = pos = @pos
+      while true
+        pos = skip_class(pos, klass)
+        break unless src.getbyte(pos) == 0x0d && src.getbyte(pos + 1) == 0x0a
+        pos += 2
+      end
+      @pos = pos
+      src.byteslice(start, pos - start)
+    end
+
+    # Skips the byte if it is at the current position.
+    def skip_byte(byte)
+      return false unless @src.getbyte(@pos) == byte
+      @pos += 1
+      true
+    end
+
+    def skip_tabs_and_spaces
+      src = @src
+      pos = @pos
+      while (b = src.getbyte(pos)) == 0x20 || b == 0x09
+        pos += 1
+      end
+      @pos = pos
+    end
+
+    # Skips "\n" or "\r\n".
+    def skip_newline
+      case @src.getbyte(@pos)
+      when 0x0a
+        @pos += 1
+      when 0x0d
+        return false unless @src.getbyte(@pos + 1) == 0x0a
+        @pos += 2
+      else
+        return false
+      end
+      true
+    end
+
+    # Returns the end of a sequence of digits that may have a "_" between two digits,
+    # or nil if pos is not at a digit.
+    def skip_digits(pos, klass)
+      src = @src
+      return nil if BYTE_CLASS[src.getbyte(pos) || EOS] & klass == 0
+      pos += 1
+      while true
+        b = src.getbyte(pos) || EOS
+        if BYTE_CLASS[b] & klass != 0
+          pos += 1
+        elsif b == 0x5f && BYTE_CLASS[src.getbyte(pos + 1) || EOS] & klass != 0
+          pos += 2
+        else
+          return pos
+        end
+      end
+    end
+
+    def two_digits?(pos)
+      src = @src
+      BYTE_CLASS[src.getbyte(pos) || EOS] & BYTE_CLASS[src.getbyte(pos + 1) || EOS] & DIGIT != 0
+    end
+
+    # Whether the keyword is at the current position and a word character does not follow it.
+    # A non-ASCII character counts as a word character.
+    def keyword?(pos, keyword)
+      len = keyword.bytesize
+      @src.byteslice(pos, len) == keyword && BYTE_CLASS[@src.getbyte(pos + len) || EOS] & WORD == 0
     end
 
     # helpers for parsing
 
     def skip_spaces
-      @s.skip(/(?:[\t\n ]|\r\n|#[^\x00-\x08\x0a-\x1f\x7f]*(?:\n|\r\n))+/)
+      src = @src
+      pos = @pos
+      while true
+        case src.getbyte(pos)
+        when 0x20, 0x09, 0x0a
+          pos += 1
+        when 0x0d
+          break unless src.getbyte(pos + 1) == 0x0a
+          pos += 2
+        when 0x23
+          last = skip_class(pos + 1, COMMENT)
+          case src.getbyte(last)
+          when 0x0a
+            pos = last + 1
+          when 0x0d
+            break unless src.getbyte(last + 1) == 0x0a
+            pos = last + 2
+          else
+            break
+          end
+        else
+          break
+        end
+      end
+      @pos = pos
 
-      skip_comment if @s.check(/#/)
+      skip_comment if src.getbyte(pos) == 0x23
     end
 
     def skip_comment
-      return if @s.skip(/#[^\x00-\x08\x0a-\x1f\x7f]*(?:\n|\r\n|\z)/)
+      @pos = skip_class(@pos + 1, COMMENT)
+      return if skip_newline || eos?
 
-      @s.skip(/[^\x00-\x08\x0a-\x1f\x7f]*/)
       unexpected_error
     end
 
     def skip_rest_of_line
-      @s.skip(/[\t ]+/)
+      skip_tabs_and_spaces
       case
-      when @s.check(/#/) then skip_comment
-      when @s.skip(/\n|\r\n/) || @s.eos?
+      when @src.getbyte(@pos) == 0x23 then skip_comment
+      when skip_newline || eos?
       else
         unexpected_error
       end
@@ -406,106 +577,295 @@ module PerfectTOML
     # parsing for strings
 
     ESCAPE_CHARS = {
-      ?b => ?\b, ?t => ?\t, ?n => ?\n, ?f => ?\f, ?r => ?\r, ?e => ?\e, ?" => ?", ?\\ => ?\\
-    }
+      0x62 => ?\b, 0x74 => ?\t, 0x6e => ?\n, 0x66 => ?\f, 0x72 => ?\r, 0x22 => ?", 0x5c => ?\\
+    }.freeze
+
+    # Reads the hexadecimal digits of an escape sequence, and returns the character,
+    # or nil if the digits are fewer than len.
+    def parse_escape_code(len)
+      src = @src
+      pos = @pos + 1
+      code = 0
+      len.times do
+        b = src.getbyte(pos) || EOS
+        return nil if BYTE_CLASS[b] & HEX_DIGIT == 0
+        code = code * 16 + (b <= 0x39 ? b - 0x30 : (b | 0x20) - 0x57)
+        pos += 1
+      end
+      @pos = pos
+      begin
+        code.chr("UTF-8")
+      rescue RangeError
+        error "invalid Unicode scalar value in string: U+%04X" % code
+      end
+    end
 
     def parse_escape_char
-      if @s.skip(/\\/)
-        if @s.skip(@re_escape_char)
-          if @s[1]
-            ESCAPE_CHARS[@s[1]]
-          else
-            code = (@s[2] || @s[3] || @s[4]).hex
-            begin
-              code.chr("UTF-8")
-            rescue RangeError
-              error "invalid Unicode scalar value in string: U+%04X" % code
+      if skip_byte(0x5c)
+        b = @src.getbyte(@pos)
+        if char = ESCAPE_CHARS[b]
+          @pos += 1
+          return char
+        end
+        char =
+          case b
+          when 0x75 then parse_escape_code(4)
+          when 0x55 then parse_escape_code(8)
+          when 0x78 then parse_escape_code(2) unless @toml_1_0
+          when 0x65
+            unless @toml_1_0
+              @pos += 1
+              ?\e
             end
           end
-        else
-          unterminated_string_error if @s.eos?
-          error "invalid escape character in string: #{ @s.peek(1).dump }"
-        end
+        return char if char
+
+        unterminated_string_error if eos?
+        error "invalid escape character in string: #{ @src.byteslice(@pos, 1).dump }"
       else
-        unterminated_string_error if @s.eos?
-        error "invalid character in string: #{ @s.peek(1).dump }"
+        unterminated_string_error if eos?
+        error "invalid character in string: #{ @src.byteslice(@pos, 1).dump }"
       end
     end
 
     def parse_basic_string
       str = +""
       while true
-        str << @s.scan(/[^\x00-\x08\x0a-\x1f\x7f"\\]*/)
-        return str if @s.skip(/"/)
+        str << scan_class(BASIC)
+        return str if skip_byte(0x22)
         str << parse_escape_char
       end
     end
 
+    # Skips up to five delimiters, and returns the number of them.
+    def skip_delimiters(delimiter)
+      src = @src
+      pos = @pos
+      pos += 1 while pos - @pos < 5 && src.getbyte(pos) == delimiter
+      count = pos - @pos
+      @pos = pos
+      count
+    end
+
+    # Skips a backslash at the end of a line and the whitespaces after it.
+    def skip_line_ending_backslash
+      src = @src
+      return false unless src.getbyte(@pos) == 0x5c
+      pos = @pos + 1
+      while (b = src.getbyte(pos)) == 0x20 || b == 0x09
+        pos += 1
+      end
+      case b
+      when 0x0a
+        pos += 1
+      when 0x0d
+        return false unless src.getbyte(pos + 1) == 0x0a
+        pos += 2
+      else
+        return false
+      end
+      while true
+        case src.getbyte(pos)
+        when 0x20, 0x09, 0x0a
+          pos += 1
+        when 0x0d
+          break unless src.getbyte(pos + 1) == 0x0a
+          pos += 2
+        else
+          break
+        end
+      end
+      @pos = pos
+      true
+    end
+
     def parse_multiline_basic_string
       # skip a newline
-      @s.skip(/\n|\r\n/)
+      skip_newline
 
       str = +""
       while true
-        str << @s.scan(@re_multiline_basic_string)
-        delimiter = @s.skip(/"{1,5}/)
-        if delimiter
+        str << (@toml_1_0 ? scan_class(ML_BASIC_OR_CR) : scan_multiline(ML_BASIC))
+        delimiter = skip_delimiters(0x22)
+        if delimiter > 0
           str << "\"" * (delimiter % 3)
           return str if delimiter >= 3
           next
         end
-        next if @s.skip(/\\[\t ]*(?:\n|\r\n)(?:[\t\n ]|\r\n)*/)
+        next if skip_line_ending_backslash
         str << parse_escape_char
       end
     end
 
     def parse_literal_string
-      str = @s.scan(/[^\x00-\x08\x0a-\x1f\x7f']*/)
-      return str if @s.skip(/'/)
-      unterminated_string_error if @s.eos?
-      error "invalid character in string: #{ @s.peek(1).dump }"
+      str = scan_class(LITERAL)
+      return str if skip_byte(0x27)
+      unterminated_string_error if eos?
+      error "invalid character in string: #{ @src.byteslice(@pos, 1).dump }"
     end
 
     def parse_multiline_literal_string
       # skip a newline
-      @s.skip(/\n|\r\n/)
+      skip_newline
 
       str = +""
       while true
-        str << @s.scan(@re_multiline_literal_string)
-        if delimiter = @s.skip(/'{1,5}/)
+        str << (@toml_1_0 ? scan_class(ML_LITERAL_OR_CR) : scan_multiline(ML_LITERAL))
+        delimiter = skip_delimiters(0x27)
+        if delimiter > 0
           str << "'" * (delimiter % 3)
           return str if delimiter >= 3
           next
         end
-        unterminated_string_error if @s.eos?
-        error "invalid character in string: #{ @s.peek(1).dump }"
+        unterminated_string_error if eos?
+        error "invalid character in string: #{ @src.byteslice(@pos, 1).dump }"
       end
     end
 
     # parsing for date/time
 
-    def parse_datetime(preread_len)
-      date = LocalDate.new(@s[1], @s[2], @s[3])
-      if @s[4]
-        time = LocalTime.new(@s[4], @s[5], @s[6] || @omitted_seconds || error("seconds field is required"))
-        datetime = LocalDateTime.new(date, time)
-        zone = @s[7]
-        datetime = datetime.to_time(zone == "z" ? "Z" : zone) if zone
-        datetime
-      else
-        date
+    # Returns the end of ":SS" or ":SS.fraction" at pos, or pos if there are no seconds.
+    def skip_seconds(pos)
+      src = @src
+      return pos unless src.getbyte(pos) == 0x3a && two_digits?(pos + 1)
+      pos += 3
+      if src.getbyte(pos) == 0x2e && BYTE_CLASS[src.getbyte(pos + 1) || EOS] & DIGIT != 0
+        pos = skip_class(pos + 2, DIGIT)
       end
-    rescue ArgumentError
-      @s.pos -= preread_len
-      error "failed to parse date or datetime \"#{ @s[0] }\""
+      pos
     end
 
-    def parse_time(preread_len)
-      LocalTime.new(@s[1], @s[2], @s[3] || @omitted_seconds || error("seconds field is required"))
-    rescue ArgumentError
-      @s.pos -= preread_len
-      error "failed to parse time \"#{ @s[0] }\""
+    # Reads "YYYY-MM-DD", which a time and a time offset may follow.
+    # Returns nil if the current position is not at a date.
+    def parse_datetime
+      src = @src
+      start = @pos
+      return nil unless two_digits?(start) && two_digits?(start + 2) && src.getbyte(start + 4) == 0x2d &&
+        two_digits?(start + 5) && src.getbyte(start + 7) == 0x2d && two_digits?(start + 8)
+
+      pos = start + 10
+      time_start = nil
+      b = src.getbyte(pos)
+      if (b == 0x74 || b == 0x54 || b == 0x20) && two_digits?(pos + 1) && src.getbyte(pos + 3) == 0x3a && two_digits?(pos + 4)
+        time_start = pos + 1
+        sec_start = pos + 7
+        pos = sec_end = skip_seconds(pos + 6)
+        case src.getbyte(pos)
+        when 0x7a, 0x5a
+          zone = "Z"
+          pos += 1
+        when 0x2b, 0x2d
+          if two_digits?(pos + 1) && src.getbyte(pos + 3) == 0x3a && two_digits?(pos + 4)
+            zone = src.byteslice(pos, 6)
+            pos += 6
+          end
+        end
+      end
+      @pos = pos
+
+      begin
+        date = LocalDate.new(src.byteslice(start, 4), src.byteslice(start + 5, 2), src.byteslice(start + 8, 2))
+        return date unless time_start
+        sec = src.byteslice(sec_start, sec_end - sec_start) if sec_end > sec_start
+        time = LocalTime.new(src.byteslice(time_start, 2), src.byteslice(time_start + 3, 2), sec || @omitted_seconds || error("seconds field is required"))
+        datetime = LocalDateTime.new(date, time)
+        datetime = datetime.to_time(zone) if zone
+        datetime
+      rescue ArgumentError
+        @pos = start
+        error "failed to parse date or datetime \"#{ src.byteslice(start, pos - start) }\""
+      end
+    end
+
+    # Reads "HH:MM", which seconds may follow.
+    # Returns nil if the current position is not at a time.
+    def parse_time
+      src = @src
+      start = @pos
+      return nil unless two_digits?(start) && src.getbyte(start + 2) == 0x3a && two_digits?(start + 3)
+
+      pos = @pos = skip_seconds(start + 5)
+      begin
+        sec = src.byteslice(start + 6, pos - start - 6) if pos > start + 5
+        LocalTime.new(src.byteslice(start, 2), src.byteslice(start + 3, 2), sec || @omitted_seconds || error("seconds field is required"))
+      rescue ArgumentError
+        @pos = start
+        error "failed to parse time \"#{ src.byteslice(start, pos - start) }\""
+      end
+    end
+
+    # parsing for numbers
+
+    # Reads an integer with the prefix "0x", "0o" or "0b".
+    # Returns nil if the current position is not at one.
+    def parse_prefixed_integer
+      src = @src
+      return nil unless src.getbyte(@pos) == 0x30
+      klass =
+        case src.getbyte(@pos + 1)
+        when 0x78 then HEX_DIGIT
+        when 0x6f then OCT_DIGIT
+        when 0x62 then BIN_DIGIT
+        else return nil
+        end
+      last = skip_digits(@pos + 2, klass)
+      return nil unless last
+
+      val = src.byteslice(@pos, last - @pos)
+      @pos = last
+      Integer(val)
+    end
+
+    # Reads a decimal integer or a float.
+    # Returns nil if the current position is not at one.
+    def parse_decimal
+      src = @src
+      start = pos = @pos
+      b = src.getbyte(pos)
+      if b == 0x2b || b == 0x2d
+        pos += 1
+        b = src.getbyte(pos)
+      end
+      if b == 0x30
+        pos += 1
+      elsif b && 0x31 <= b && b <= 0x39
+        pos = skip_digits(pos, DIGIT)
+      else
+        return nil
+      end
+
+      float = false
+      if src.getbyte(pos) == 0x2e && (last = skip_digits(pos + 1, DIGIT))
+        float = true
+        pos = last
+      end
+      b = src.getbyte(pos)
+      if b == 0x45 || b == 0x65
+        b = src.getbyte(pos + 1)
+        last = skip_digits(b == 0x2b || b == 0x2d ? pos + 2 : pos + 1, DIGIT)
+        if last
+          float = true
+          pos = last
+        end
+      end
+
+      val = src.byteslice(start, pos - start)
+      @pos = pos
+      float ? Float(val) : Integer(val)
+    end
+
+    # Reads "inf" or "nan", which may follow a sign.
+    # Returns nil if the current position is not at one.
+    def parse_inf_or_nan
+      b = @src.getbyte(@pos)
+      pos = b == 0x2b || b == 0x2d ? @pos + 1 : @pos
+      if keyword?(pos, "inf")
+        @pos = pos + 3
+        b == 0x2d ? -Float::INFINITY : Float::INFINITY
+      elsif keyword?(pos, "nan")
+        @pos = pos + 3
+        Float::NAN
+      end
     end
 
     # parsing for inline array/table
@@ -514,11 +874,11 @@ module PerfectTOML
       ary = []
       while true
         skip_spaces
-        break if @s.skip(/\]/)
+        break if skip_byte(0x5d)
         ary << parse_value
         skip_spaces
-        next if @s.skip(/,/)
-        break if @s.skip(/\]/)
+        next if skip_byte(0x2c)
+        break if skip_byte(0x5d)
         unexpected_error
       end
       ary
@@ -528,26 +888,26 @@ module PerfectTOML
       if @allow_newline_in_inline_table
         skip_spaces
       else
-        @s.skip(/[\t ]*/)
+        skip_tabs_and_spaces
       end
     end
 
     def parse_inline_table
       skip_inline_table_spaces
-      if @s.skip(/\}/)
+      if skip_byte(0x7d)
         {}
       else
         tmp_node = Node.new(1, nil)
         while true
-          @keys_start_pos = @s.pos
+          @keys_start_pos = @pos
           keys = parse_keys
           skip_inline_table_spaces
-          unexpected_error unless @s.skip(/=/)
+          unexpected_error unless skip_byte(0x3d)
           skip_inline_table_spaces
           define_value(tmp_node, keys)
           skip_inline_table_spaces
-          skip_inline_table_spaces if comma_seen = @s.skip(/,/)
-          break if (@allow_newline_in_inline_table || !comma_seen) && @s.skip(/\}/)
+          skip_inline_table_spaces if comma_seen = skip_byte(0x2c)
+          break if (@allow_newline_in_inline_table || !comma_seen) && skip_byte(0x7d)
           unexpected_error unless comma_seen
         end
         tmp_node.table
@@ -559,55 +919,73 @@ module PerfectTOML
     def parse_keys
       keys = []
       while true
-        case
-        when key = @s.scan(/[A-Za-z0-9_\-]+/)
-        when @s.skip(/"/) then key = parse_basic_string
-        when @s.skip(/'/) then key = parse_literal_string
+        case @src.getbyte(@pos)
+        when 0x22
+          @pos += 1
+          key = parse_basic_string
+        when 0x27
+          @pos += 1
+          key = parse_literal_string
         else
-          unexpected_error
+          key = scan_class(BARE_KEY)
+          unexpected_error if key.empty?
         end
 
         key = key.to_sym if @symbolize_names
 
         keys << key
 
-        @s.skip(/[\t ]*/)
-        next if @s.skip(/\.[\t ]*/)
-
-        return keys
+        skip_tabs_and_spaces
+        return keys unless skip_byte(0x2e)
+        skip_tabs_and_spaces
       end
     end
 
     def parse_value
-      case
-      when @s.skip(/"/)
-        @s.skip(/""/) ? parse_multiline_basic_string : parse_basic_string
-      when @s.skip(/'/)
-        @s.skip(/''/) ? parse_multiline_literal_string : parse_literal_string
-      when len = @s.skip(/(\d{4})-(\d{2})-(\d{2})(?:[tT ](\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?([zZ]|[-+]\d{2}:\d{2})?)?/)
-        parse_datetime(len)
-      when len = @s.skip(/(\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?/)
-        parse_time(len)
-      when val = @s.scan(/0x\h(?:_?\h)*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*/)
-        Integer(val)
-      when val1 = @s.scan(/[+\-]?(?:0|[1-9](?:_?[0-9])*)/)
-        val2 = @s.scan(/\.[0-9](?:_?[0-9])*/)
-        val3 = @s.scan(/[Ee][+\-]?[0-9](?:_?[0-9])*/)
-        if val2 || val3
-          Float(val1 + (val2 || "") + (val3 || ""))
+      src = @src
+      case src.getbyte(@pos)
+      when 0x22
+        if src.getbyte(@pos + 1) == 0x22 && src.getbyte(@pos + 2) == 0x22
+          @pos += 3
+          parse_multiline_basic_string
         else
-          Integer(val1)
+          @pos += 1
+          parse_basic_string
         end
-      when @s.skip(/true\b/)
+      when 0x27
+        if src.getbyte(@pos + 1) == 0x27 && src.getbyte(@pos + 2) == 0x27
+          @pos += 3
+          parse_multiline_literal_string
+        else
+          @pos += 1
+          parse_literal_string
+        end
+      when 0x30..0x39
+        val = parse_datetime
+        val = parse_time if val.nil?
+        val = parse_prefixed_integer if val.nil?
+        val.nil? ? parse_decimal : val
+      when 0x2b, 0x2d
+        val = parse_decimal
+        val = parse_inf_or_nan if val.nil?
+        val.nil? ? unexpected_error : val
+      when 0x74
+        unexpected_error unless keyword?(@pos, "true")
+        @pos += 4
         true
-      when @s.skip(/false\b/)
+      when 0x66
+        unexpected_error unless keyword?(@pos, "false")
+        @pos += 5
         false
-      when @s.skip(/\[/)
+      when 0x5b
+        @pos += 1
         parse_array
-      when @s.skip(/\{/)
+      when 0x7b
+        @pos += 1
         parse_inline_table
-      when val = @s.scan(/([+\-])?(?:(inf)|(nan))\b/)
-        @s[2] ? @s[1] == "-" ? -Float::INFINITY : Float::INFINITY : Float::NAN
+      when 0x69, 0x6e
+        val = parse_inf_or_nan
+        val.nil? ? unexpected_error : val
       else
         unexpected_error
       end
@@ -759,29 +1137,30 @@ module PerfectTOML
       while true
         skip_spaces
 
-        break if @s.eos?
+        break if eos?
 
-        case @s.skip(/\[\[?/)
-        when 1
-          @keys_start_pos = @s.pos - 1
-          @s.skip(/[\t ]*/)
-          *keys, last_key = parse_keys
-          unexpected_error unless @s.skip(/\]/)
-          skip_rest_of_line
-          @topic_node = define_table(declare_tables(keys), last_key)
-
-        when 2
-          @keys_start_pos = @s.pos - 2
-          @s.skip(/[\t ]*/)
-          *keys, last_key = parse_keys
-          unexpected_error unless @s.skip(/\]\]/)
-          skip_rest_of_line
-          @topic_node = define_array(declare_tables(keys), last_key)
-
+        if skip_byte(0x5b)
+          if skip_byte(0x5b)
+            @keys_start_pos = @pos - 2
+            skip_tabs_and_spaces
+            *keys, last_key = parse_keys
+            unexpected_error unless @src.getbyte(@pos) == 0x5d && @src.getbyte(@pos + 1) == 0x5d
+            @pos += 2
+            skip_rest_of_line
+            @topic_node = define_array(declare_tables(keys), last_key)
+          else
+            @keys_start_pos = @pos - 1
+            skip_tabs_and_spaces
+            *keys, last_key = parse_keys
+            unexpected_error unless skip_byte(0x5d)
+            skip_rest_of_line
+            @topic_node = define_table(declare_tables(keys), last_key)
+          end
         else
-          @keys_start_pos = @s.pos
+          @keys_start_pos = @pos
           keys = parse_keys
-          unexpected_error unless @s.skip(/=[\t ]*/)
+          unexpected_error unless skip_byte(0x3d)
+          skip_tabs_and_spaces
           define_value(@topic_node, keys)
           skip_rest_of_line
         end

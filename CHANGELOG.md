@@ -1,5 +1,9 @@
 # PerfectTOML Changelog
 
+## Unreleased
+
+* Scan the source in pure Ruby, without StringScanner and Regexp (the gem no longer requires strscan)
+
 ## 0.9.1 / 2026-02-26
 
 * Add preliminary support for TOML 1.1.0 (`PerfectTOML.parse(str, version: "1.1")`)
